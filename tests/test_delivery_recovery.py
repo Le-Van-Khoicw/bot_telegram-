@@ -18,9 +18,19 @@ OID = "ORD20261202120000ABCD"
 
 class Worksheet:
     def __init__(self, title, records=()):
-        self.headers = DEFAULT_HEADERS[title]
+        self.headers = list(DEFAULT_HEADERS[title])
         self.rows = [[str(record.get(key, "")) for key in self.headers] for record in records]
         self.fail_append = False
+        self.last_append_mode = None
+
+    @property
+    def col_count(self):
+        return len(self.headers)
+
+    def add_cols(self, count):
+        self.headers.extend([""] * count)
+        for row in self.rows:
+            row.extend([""] * count)
 
     def get_all_values(self):
         return [self.headers[:]] + [row[:] for row in self.rows]
@@ -33,7 +43,10 @@ class Worksheet:
 
     def update_cells(self, cells, **kwargs):
         for cell in cells:
-            self.rows[cell.row - 2][cell.col - 1] = str(cell.value)
+            if cell.row == 1:
+                self.headers[cell.col - 1] = str(cell.value)
+            else:
+                self.rows[cell.row - 2][cell.col - 1] = str(cell.value)
 
     def update_cell(self, row, col, value):
         self.rows[row - 2][col - 1] = str(value)
@@ -42,6 +55,10 @@ class Worksheet:
         if self.fail_append:
             raise OSError("simulated fulfillment write failure")
         self.rows.extend([list(row) for row in rows])
+
+    def append_row(self, row, **kwargs):
+        self.last_append_mode = kwargs.get("value_input_option")
+        self.append_rows([row], **kwargs)
 
 
 class DeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -325,6 +342,147 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 result = await task
         self.assertEqual(result, {"ok": True})
+
+    async def test_append_verifies_order_and_preserves_timestamp_as_raw(self):
+        self.orders.rows.clear()
+        row = {"order_id": OID, "user_id": 123, "stock_code": "TEST", "qty": 1,
+               "total": 0, "status": "PENDING", "created_at": "2026-12-02 14:45:32"}
+        shop.append_order(row)
+        shop.append_order(row)
+        self.assertEqual(len(self.orders.rows), 1)
+        self.assertEqual(self.orders.last_append_mode, "RAW")
+        self.assertEqual(shop.get_order(OID)["created_at"], "2026-12-02 14:45:32")
+
+    async def test_missing_order_id_header_is_rejected_before_append(self):
+        self.orders.headers[0] = "wrong_column"
+        with self.assertRaisesRegex(RuntimeError, "order_id"):
+            shop.append_order({"order_id": OID})
+        self.assertEqual(len(self.orders.rows), 1)
+
+    async def test_append_with_blank_header_gap_keeps_column_alignment(self):
+        self.orders.headers.insert(2, "")
+        self.orders.rows.clear()
+        row = {"order_id": OID, "user_id": 123, "stock_code": "TEST", "qty": 1,
+               "total": 4000, "created_at": "2026-12-02 14:45:32"}
+        shop.append_order(row)
+        self.assertEqual(shop.get_order(OID)["stock_code"], "TEST")
+        self.assertEqual(shop.get_order(OID)["total"], "4000")
+
+    async def test_unreadable_saved_order_is_not_reported_successful(self):
+        self.orders.rows.clear()
+        row = {"order_id": OID, "user_id": 123, "stock_code": "TEST", "qty": 1, "total": 4000}
+        with patch.object(shop, "get_order", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "could not be verified"):
+                shop.append_order(row)
+
+    async def test_invalid_order_schema_does_not_reserve_stock_or_show_qr(self):
+        self.orders.headers[0] = "wrong_column"
+        bot = SimpleNamespace(send_message=AsyncMock())
+        product = {"product_id": "test", "name": "Test", "stock_code": "TEST", "price": 4000}
+        with patch.object(shop, "reserve_items_from_pool") as reserve, \
+             patch.object(shop, "send_checkout_qr", AsyncMock()) as send:
+            result = await shop.checkout_flow(123, product, 1, SimpleNamespace(bot=bot))
+        self.assertFalse(result)
+        reserve.assert_not_called()
+        send.assert_not_awaited()
+
+    async def test_failed_order_save_does_not_show_payment_qr(self):
+        bot = SimpleNamespace(send_message=AsyncMock(), send_chat_action=AsyncMock())
+        product = {"product_id": "test", "name": "Test", "stock_code": "TEST", "price": 4000}
+        with patch.object(shop, "stock_count_ready_by_code_cached", return_value={"TEST": 1}), \
+             patch.object(shop, "reserve_items_from_pool", return_value=[{"price": 4000}]), \
+             patch.object(shop, "append_order", side_effect=OSError("write failed")), \
+             patch.object(shop, "release_hold_by_order", return_value=1) as release, \
+             patch.object(shop, "fetch_qr_bytes", AsyncMock(return_value=b"png")), \
+             patch.object(shop, "send_checkout_qr", AsyncMock()) as send:
+            result = await shop.checkout_flow(123, product, 1, SimpleNamespace(bot=bot))
+        self.assertFalse(result)
+        send.assert_not_awaited()
+        release.assert_called_once()
+
+    async def test_bank_payload_with_short_code_still_extracts_full_order(self):
+        payload = {"code": "ORD2026120212", "description": f"BankAPINotify ref-{OID}-CHUYEN TIEN",
+                   "transferType": "in", "transferAmount": 10000, "id": 321}
+        await payments.process_payment(payload)
+        self.assertEqual(self.order()["status"], "DELIVERED")
+
+    async def test_successful_checkout_saves_order_before_sending_photo(self):
+        self.orders.rows.clear()
+        bot = SimpleNamespace(send_message=AsyncMock(), send_chat_action=AsyncMock())
+        context = SimpleNamespace(bot=bot, application=SimpleNamespace(job_queue=None))
+        product = {"product_id": "test", "name": "Test", "stock_code": "TEST", "price": 4000}
+
+        async def send_qr(*args, **kwargs):
+            self.assertIsNotNone(shop.get_order(OID))
+            self.assertEqual(shop.get_order(OID)["total"], "4000")
+            return SimpleNamespace(message_id=42)
+
+        with patch.object(shop, "stock_count_ready_by_code_cached", return_value={"TEST": 1}), \
+             patch.object(shop, "reserve_items_from_pool", return_value=[{"price": 4000}]), \
+             patch.object(shop, "generate_order_id", return_value=OID), \
+             patch.object(shop, "fetch_qr_bytes", AsyncMock(return_value=b"png")), \
+             patch.object(shop, "send_checkout_qr", side_effect=send_qr), \
+             patch.object(shop, "admin_customer_text", AsyncMock(return_value="customer")), \
+             patch.object(shop, "notify_admins", AsyncMock()):
+            self.assertTrue(await shop.checkout_flow(123, product, 1, context))
+        self.assertEqual(shop.get_order(OID)["qr_msg_id"], "42")
+
+
+class QrTests(unittest.IsolatedAsyncioTestCase):
+    async def test_qr_url_and_displayed_note_use_same_template(self):
+        from urllib.parse import parse_qs, urlparse
+        with patch.dict(shop.PAYMENT_INFO, {"bank_number": "000123", "bank_code": "MB",
+                                           "note_template": "VM-{order_id}"}):
+            url = urlparse(shop.build_vietqr_image_url(OID, 4000))
+            params = parse_qs(url.query)
+            self.assertEqual(url.netloc, "vietqr.app")
+            self.assertEqual(params["acc"], ["000123"])
+            self.assertEqual(params["amount"], ["4000"])
+            self.assertEqual(params["des"], [shop.payment_note(OID)])
+
+    async def test_svg_returned_as_png_is_rejected(self):
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b"<svg>" + b"x" * 200
+        with patch.object(shop.urllib.request, "urlopen", return_value=response), \
+             patch.object(shop.asyncio, "sleep", AsyncMock()):
+            self.assertIsNone(await shop.fetch_qr_bytes("https://example.com/qr.png"))
+
+    async def test_real_png_is_accepted(self):
+        data = b"\x89PNG\r\n\x1a\n" + b"x" * 200
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value = data
+        with patch.object(shop.urllib.request, "urlopen", return_value=response):
+            self.assertEqual(await shop.fetch_qr_bytes("https://example.com/qr.png"), data)
+
+    async def test_qr_is_uploaded_as_bytes_instead_of_external_url(self):
+        bot = SimpleNamespace(send_photo=AsyncMock(return_value=SimpleNamespace(message_id=1)),
+                              send_message=AsyncMock())
+        await shop.send_checkout_qr(bot, 123, OID, 4000, "Payment", qr_bytes=b"image")
+        self.assertEqual(bot.send_photo.await_args.kwargs["photo"].getvalue(), b"image")
+        bot.send_message.assert_not_awaited()
+
+    async def test_long_caption_keeps_qr_as_photo(self):
+        bot = SimpleNamespace(send_photo=AsyncMock(), send_message=AsyncMock())
+        await shop.send_checkout_qr(bot, 123, OID, 4000, "x" * 2000, qr_bytes=b"image")
+        self.assertLess(len(bot.send_photo.await_args.kwargs["caption"]), 1024)
+        bot.send_message.assert_not_awaited()
+
+    async def test_markdown_error_retries_photo_with_plain_caption(self):
+        from telegram.error import BadRequest
+        bot = SimpleNamespace(send_photo=AsyncMock(side_effect=[BadRequest("Can't parse entities"),
+                                                               SimpleNamespace(message_id=1)]),
+                              send_message=AsyncMock())
+        await shop.send_checkout_qr(bot, 123, OID, 4000, "bad *markup", qr_bytes=b"image")
+        self.assertEqual(bot.send_photo.await_count, 2)
+        self.assertIsNone(bot.send_photo.await_args.kwargs["parse_mode"])
+        bot.send_message.assert_not_awaited()
+
+    async def test_provider_failure_keeps_manual_link_as_last_resort(self):
+        bot = SimpleNamespace(send_photo=AsyncMock(), send_message=AsyncMock())
+        with patch.object(shop, "fetch_qr_bytes", AsyncMock(return_value=None)):
+            await shop.send_checkout_qr(bot, 123, OID, 4000, "Payment")
+        bot.send_photo.assert_not_awaited()
+        self.assertEqual(bot.send_message.await_count, 1)
 
 
 if __name__ == "__main__":

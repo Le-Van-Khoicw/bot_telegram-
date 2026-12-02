@@ -538,25 +538,19 @@ def generate_order_id() -> str:
     return f"ORD{now_dt().strftime('%Y%m%d%H%M%S')}{suffix}"
 
 def build_vietqr_image_url(order_id: str, amount: int) -> str:
-    """QR động theo order_id (addInfo) bằng img.vietqr.io"""
-    from urllib.parse import quote
+    """SePay renders VietQR as a Telegram-compatible PNG (not an SVG quicklink)."""
+    from urllib.parse import urlencode
+    return "https://vietqr.app/img?" + urlencode({
+        "acc": PAYMENT_INFO["bank_number"].strip(),
+        "bank": normalized_bank_code(),
+        "amount": int(amount),
+        "des": payment_note(order_id),
+        "template": "compact",
+    })
 
-    # note_template có thể là "{order_id}" hoặc "VM{order_id}"...
-    raw_note = PAYMENT_INFO["note_template"].format(order_id=order_id)
 
-    # ✅ ép nội dung CK về dạng sạch: bỏ '-' và mọi ký tự lạ
-    add_info = normalize_order_ref(raw_note)
-
-    bank = normalized_bank_code()
-    acc  = PAYMENT_INFO["bank_number"].strip()
-    name = PAYMENT_INFO["bank_owner"].strip()
-
-    return (
-        f"https://img.vietqr.io/image/{bank}-{acc}-compact2.png"
-        f"?amount={int(amount)}"
-        f"&addInfo={quote(add_info)}"
-        f"&accountName={quote(name)}"
-    )
+def payment_note(order_id: str) -> str:
+    return normalize_order_ref(PAYMENT_INFO["note_template"].format(order_id=order_id))
 
 
 def checkout_keyboard_pending_with_qr(order_id: str, qr_url: str) -> InlineKeyboardMarkup:
@@ -572,18 +566,79 @@ def checkout_keyboard_pending_with_qr(order_id: str, qr_url: str) -> InlineKeybo
 
 
 async def fetch_qr_bytes(url: str, timeout: int = 12) -> Optional[bytes]:
-    """Tải ảnh QR về bytes để tránh Telegram tự fetch URL (hay lỗi không hiện QR)."""
-    def _dl() -> bytes:
+    """Download only PNG/JPEG; an SVG with a .png URL is not a Telegram photo."""
+    def download() -> bytes:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+            data = resp.read(2_000_001)
+        if len(data) > 2_000_000:
+            raise ValueError("QR image exceeds size limit")
+        if not (data.startswith(b"\x89PNG\r\n\x1a\n") or data.startswith(b"\xff\xd8\xff")):
+            raise ValueError("QR provider returned a non-PNG/JPEG response")
+        return data
 
+    for attempt in range(2):
+        try:
+            return await asyncio.to_thread(download)
+        except Exception as exc:
+            logger.warning("QR_DOWNLOAD_FAILED attempt=%s reason=%s", attempt + 1, exc)
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+    return None
+
+
+def compact_checkout_caption(order_id: str, amount: int) -> str:
+    return (
+        "⏳ THANH TOÁN ĐƠN HÀNG\n\n"
+        f"Mã đơn: {order_id}\n"
+        f"Số tiền: {fmt_price(amount)}\n"
+        f"Ngân hàng: {normalized_bank_code()}\n"
+        f"STK: {PAYMENT_INFO['bank_number']}\n"
+        f"Nội dung CK: {payment_note(order_id)}\n\n"
+        "Quét hoặc lưu ảnh QR này để thanh toán. Bot tự giao khi nhận được giao dịch."
+    )
+
+
+async def send_checkout_qr(bot, user_id: int, order_id: str, amount: int,
+                           caption: str, qr_bytes: Optional[bytes] = None):
+    """Shared photo path for normal checkout, slots, and updated promo totals."""
+    from telegram.error import BadRequest, TelegramError
+
+    qr_url = build_vietqr_image_url(order_id, amount)
+    image = qr_bytes if qr_bytes is not None else await fetch_qr_bytes(qr_url, timeout=6)
+    markup = checkout_keyboard_pending_with_qr(order_id, qr_url)
+    if image:
+        # Telegram captions have a smaller limit than ordinary text messages.
+        short = compact_checkout_caption(order_id, amount)
+        photo_caption = caption if len(caption) <= 1000 else short
+        mode = "Markdown" if photo_caption == caption else None
+        for attempt in range(2):
+            photo = io.BytesIO(image)
+            photo.name = "vietqr.png"
+            try:
+                return await bot.send_photo(chat_id=user_id, photo=photo, caption=photo_caption,
+                                            parse_mode=mode, reply_markup=markup)
+            except BadRequest as exc:
+                logger.warning("QR_PHOTO_REJECTED order=%s reason=%s", order_id, exc)
+                # Keep the photo when only rich text/caption formatting was rejected.
+                if attempt == 0 and any(word in str(exc).lower() for word in ("parse", "entit", "caption")):
+                    photo_caption, mode = short, None
+                    continue
+                break
+            except TelegramError as exc:
+                logger.warning("QR_PHOTO_FAILED order=%s reason=%s", order_id, exc)
+                break
+    else:
+        logger.warning("QR_IMAGE_UNAVAILABLE order=%s", order_id)
+    logger.warning("QR_TEXT_FALLBACK order=%s", order_id)
+    text = caption + "\n\n🔗 Ảnh QR tạm chưa gửi được. Bạn có thể mở QR bên dưới."
     try:
-        data = await asyncio.to_thread(_dl)
-        return data if data and len(data) > 100 else None
-    except Exception as e:
-        logger.warning("fetch_qr_bytes failed: %s", e)
-        return None
+        return await bot.send_message(chat_id=user_id, text=text, parse_mode="Markdown",
+                                      reply_markup=markup, disable_web_page_preview=True)
+    except BadRequest:
+        return await bot.send_message(chat_id=user_id, text=compact_checkout_caption(order_id, amount),
+                                      reply_markup=markup, disable_web_page_preview=True)
+
 
 def remaining_seconds(created_at: str, ttl_seconds: int) -> int:
     try:
@@ -617,7 +672,7 @@ def build_checkout_caption_with_countdown(
     bank_code = normalized_bank_code()
     safe_product_name = escape_markdown(str(product_name), version=1)
 
-    pay_note = normalize_order_ref(order_id) # hàm của bạn đã bỏ ký tự lạ
+    pay_note = payment_note(order_id)
     price_note_line = f"ℹ️ {price_note}\n" if price_note else ""
     subtotal = normalize_int(subtotal, 0)
     promo_discount = normalize_int(promo_discount, 0)
@@ -1970,25 +2025,47 @@ def mark_sold_and_get_secrets(order_id: str) -> List[Dict[str, str]]:
     return items
 
 # ================== ORDERS ==================
+def validate_order_headers() -> Dict[str, int]:
+    init_sheets()
+    raw = [str(value).strip().lower() for value in _ws_orders.row_values(1)]
+    names = [value for value in raw if value]
+    if len(names) != len(set(names)):
+        raise RuntimeError("ORDERS has duplicate column names")
+    headers = {name: col for col, name in enumerate(raw, start=1) if name}
+    required = {"order_id", "user_id", "stock_code", "qty", "total", "status", "created_at",
+                "qr_msg_id", "paid_at", "tx_id", "delivered_at", "deliver_text"}
+    missing = sorted(required - headers.keys())
+    if missing:
+        raise RuntimeError("ORDERS missing required columns: " + ", ".join(missing))
+    return headers
+
+
 def append_order(order_row: Dict[str, Any]) -> None:
     init_sheets()
-    h = headers_map(_ws_orders)
-    if not h:
-        raise RuntimeError("ORDERS thiếu header row")
+    h = validate_order_headers()
+    order_id = str(order_row.get("order_id") or "").strip()
+    if not order_id:
+        raise ValueError("Missing order_id")
+    existing = get_order(order_id)
+    if existing:
+        if any(str(existing.get(key, "")) != str(order_row.get(key, ""))
+               for key in ("user_id", "stock_code", "qty", "total")):
+            raise RuntimeError("Order ID already belongs to different checkout data")
+        return
     extra_headers = ["subtotal", "promo_code", "promo_discount"]
     cells: List[Cell] = []
     for key in extra_headers:
         if key not in h:
-            col = len(h) + 1
+            col = max(h.values(), default=0) + 1
             h[key] = col
             cells.append(Cell(1, col, key))
     if cells:
         col_count = int(getattr(_ws_orders, "col_count", 0) or 0)
-        if len(h) > col_count:
-            _ws_orders.add_cols(len(h) - col_count)
+        if max(h.values()) > col_count:
+            _ws_orders.add_cols(max(h.values()) - col_count)
         _ws_orders.update_cells(cells, value_input_option="USER_ENTERED")
 
-    row_values = [""] * len(h)
+    row_values = [""] * max(h.values())
 
     def put(key: str, value: Any):
         c = h.get(key.lower())
@@ -2011,7 +2088,13 @@ def append_order(order_row: Dict[str, Any]) -> None:
     put("deliver_text", order_row.get("deliver_text", ""))
     put("created_at", order_row.get("created_at", now_str()))
 
-    _ws_orders.append_row(row_values, value_input_option="USER_ENTERED")
+    # RAW preserves the timestamp format and account/order identifiers across Sheet locales.
+    _ws_orders.append_row(row_values, value_input_option="RAW")
+    saved = get_order(order_id)
+    if not saved or any(str(saved.get(key, "")) != str(order_row.get(key, ""))
+                        for key in ("user_id", "stock_code", "qty", "total")):
+        raise RuntimeError("Order write could not be verified; payment QR was not sent")
+    logger.info("ORDER_SAVED order=%s orders_tab=%s", order_id, TAB_ORDERS)
 
 def get_order(order_id: str) -> Optional[Dict[str, str]]:
     init_sheets()
@@ -3014,20 +3097,7 @@ async def handle_slot_email_input(update: Update, context: ContextTypes.DEFAULT_
         promo_code=promo_code,
         promo_discount=promo_discount,
     )
-    qr_url = build_vietqr_image_url(order_id, total)
-    qr_bytes = await fetch_qr_bytes(qr_url, timeout=6)
-    if qr_bytes:
-        bio = io.BytesIO(qr_bytes)
-        bio.name = "vietqr.png"
-        msg = await context.bot.send_photo(chat_id=user_id, photo=bio, caption=caption, parse_mode="Markdown", reply_markup=checkout_keyboard_pending(order_id))
-    else:
-        msg = await context.bot.send_message(
-            chat_id=user_id,
-            text=caption + "\n\n🔗 Nếu ảnh QR không hiện, bấm nút *Mở QR thanh toán* bên dưới.",
-            parse_mode="Markdown",
-            reply_markup=checkout_keyboard_pending_with_qr(order_id, qr_url),
-            disable_web_page_preview=True,
-        )
+    msg = await send_checkout_qr(context.bot, user_id, order_id, total, caption)
     await gs_call(set_order_fields, order_id, {"qr_msg_id": str(msg.message_id)})
     await schedule_ttl(context.application, user_id, order_id)
     await notify_admins(
@@ -3369,6 +3439,14 @@ async def checkout_flow(
             ]]),
         )
 
+    try:
+        await gs_call(validate_order_headers)
+    except Exception:
+        logger.exception("CHECKOUT_STORAGE_INVALID orders_tab=%s", TAB_ORDERS)
+        await context.bot.send_message(chat_id=user_id,
+            text="Tạm chưa tạo được đơn do lỗi lưu dữ liệu. Bạn chưa cần chuyển tiền; shop đang kiểm tra.")
+        return False
+
     # ✅ đọc stock bằng cache + thread
     ready_map = await gs_call(stock_count_ready_by_code_cached)
     ready = ready_map.get(str(product["stock_code"]).strip().upper(), 0)
@@ -3451,23 +3529,39 @@ async def checkout_flow(
     qr_task = asyncio.create_task(fetch_qr_bytes(qr_url, timeout=6))
 
     # ✅ lưu order trong thread
-    await gs_call(append_order, {
-        "order_id": order_id,
-        "user_id": user_id,
-        "stock_code": product["stock_code"],
-        "qty": qty,
-        "total": total,
-        "subtotal": subtotal,
-        "promo_code": promo_code,
-        "promo_discount": promo_discount,
-        "status": "PENDING",
-        "qr_msg_id": "",
-        "paid_at": "",
-        "tx_id": "",
-        "delivered_at": "",
-        "deliver_text": "",
-        "created_at": created_at,
-    })
+    try:
+        await gs_call(append_order, {
+            "order_id": order_id,
+            "user_id": user_id,
+            "stock_code": product["stock_code"],
+            "qty": qty,
+            "total": total,
+            "subtotal": subtotal,
+            "promo_code": promo_code,
+            "promo_discount": promo_discount,
+            "status": "PENDING",
+            "qr_msg_id": "",
+            "paid_at": "",
+            "tx_id": "",
+            "delivered_at": "",
+            "deliver_text": "",
+            "created_at": created_at,
+        })
+    except Exception:
+        logger.exception("CHECKOUT_SAVE_FAILED order=%s orders_tab=%s", order_id, TAB_ORDERS)
+        qr_task.cancel()
+        try:
+            await qr_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await gs_call(release_hold_by_order, order_id, "CANCELLED")
+        except Exception:
+            logger.exception("CHECKOUT_ROLLBACK_FAILED order=%s", order_id)
+        await context.bot.send_message(chat_id=user_id,
+            text="Tạm chưa lưu được đơn. Bạn chưa cần chuyển tiền; vui lòng thử lại sau.")
+        return False
+
 
     if edit_query:
         try:
@@ -3489,75 +3583,16 @@ async def checkout_flow(
         promo_discount=promo_discount,
     )
 
-    # ✅ lấy qr bytes (nếu fail -> None)
     try:
         img_bytes = await qr_task
     except Exception:
         img_bytes = None
-
-    qr_msg_id = ""
+    message = await send_checkout_qr(context.bot, user_id, order_id, total, caption, qr_bytes=img_bytes)
+    qr_msg_id = str(message.message_id)
     try:
-        if img_bytes:
-            bio = io.BytesIO(img_bytes)
-            bio.name = "vietqr.png"
-            m = await context.bot.send_photo(
-                chat_id=user_id,
-                photo=bio,
-                caption=caption,
-                parse_mode="Markdown",
-                reply_markup=checkout_keyboard_pending(order_id),
-            )
-        else:
-            m = await context.bot.send_photo(
-                chat_id=user_id,
-                photo=qr_url,
-                caption=caption,
-                parse_mode="Markdown",
-                reply_markup=checkout_keyboard_pending(order_id),
-            )
-
-        qr_msg_id = str(m.message_id)
-        try:
-            await gs_call(set_order_fields, order_id, {"qr_msg_id": qr_msg_id})
-        except Exception as exc:
-            logger.warning("set qr_msg_id failed order=%s msg_id=%s: %s", order_id, qr_msg_id, exc)
-
-    except Exception as e:
-        logger.error("❌ send_photo failed for %s | qr_url=%s | err=%s", order_id, qr_url, e)
-        try:
-            m = await context.bot.send_message(
-                chat_id=user_id,
-                text=caption + "\n\n🔗 Nếu ảnh QR không hiện, bấm nút *Mở QR thanh toán* bên dưới.",
-                parse_mode="Markdown",
-                reply_markup=checkout_keyboard_pending_with_qr(order_id, qr_url),
-                disable_web_page_preview=True,
-            )
-        except Exception as msg_err:
-            logger.error("❌ send fallback checkout text failed for %s | err=%s", order_id, msg_err)
-            plain_text = (
-                "⏳ ĐANG CHỜ THANH TOÁN\n\n"
-                f"🧾 Mã đơn: {order_id}\n"
-                f"📦 SP: {product['name']} - {fmt_price(int(product['price']))}\n"
-                f"🔢 SL: {qty}\n"
-                f"💰 Tổng: {fmt_price(total)}\n\n"
-                f"⏳ Hết hạn sau: {format_countdown(ORDER_TTL_SECONDS)}\n\n"
-                "📌 Thanh toán:\n"
-                f"• STK: {PAYMENT_INFO['bank_number']}\n"
-                f"• Bank: {normalized_bank_code()}\n"
-                f"• Nội dung CK: {normalize_order_ref(order_id)}\n\n"
-                "🔗 Nếu ảnh QR không hiện, bấm nút Mở QR thanh toán bên dưới."
-            )
-            m = await context.bot.send_message(
-                chat_id=user_id,
-                text=plain_text,
-                reply_markup=checkout_keyboard_pending_with_qr(order_id, qr_url),
-                disable_web_page_preview=True,
-            )
-        qr_msg_id = str(m.message_id)
-        try:
-            await gs_call(set_order_fields, order_id, {"qr_msg_id": qr_msg_id})
-        except Exception as exc:
-            logger.warning("set fallback qr_msg_id failed order=%s msg_id=%s: %s", order_id, qr_msg_id, exc)
+        await gs_call(set_order_fields, order_id, {"qr_msg_id": qr_msg_id})
+    except Exception:
+        logger.exception("CHECKOUT_MESSAGE_SAVE_FAILED order=%s", order_id)
 
     try:
         await schedule_ttl(context.application, user_id, order_id)
@@ -3669,25 +3704,7 @@ async def resend_checkout_message(context: ContextTypes.DEFAULT_TYPE, user_id: i
         )
         await gs_call(set_order_fields, order_id, {"qr_msg_id": str(msg.message_id)})
         return
-    qr_bytes = await fetch_qr_bytes(qr_url, timeout=6)
-    if qr_bytes:
-        bio = io.BytesIO(qr_bytes)
-        bio.name = "vietqr.png"
-        msg = await context.bot.send_photo(
-            chat_id=user_id,
-            photo=bio,
-            caption=caption,
-            parse_mode="Markdown",
-            reply_markup=checkout_keyboard_pending(order_id),
-        )
-    else:
-        msg = await context.bot.send_message(
-            chat_id=user_id,
-            text=caption + "\n\n🔗 Nếu ảnh QR không hiện, bấm nút *Mở QR thanh toán* bên dưới.",
-            parse_mode="Markdown",
-            reply_markup=checkout_keyboard_pending_with_qr(order_id, qr_url),
-            disable_web_page_preview=True,
-        )
+    msg = await send_checkout_qr(context.bot, user_id, order_id, total, caption)
     await gs_call(set_order_fields, order_id, {"qr_msg_id": str(msg.message_id)})
 
 
@@ -3751,14 +3768,14 @@ async def confirm_paid(update: Update, context: ContextTypes.DEFAULT_TYPE, order
 
     order = await gs_call(get_order, order_id)
     if not order:
-        try:
-            return await q.edit_message_caption(caption="❌ Không tìm thấy đơn.", parse_mode="Markdown")
-        except Exception:
-            return await context.bot.send_message(
-                chat_id=q.from_user.id,
-                text="❌ Không tìm thấy đơn.",
-                reply_markup=main_menu_keyboard(),
-            )
+        from db_storage import postgres_enabled
+        logger.error("CONFIRM_ORDER_MISSING order=%s backend=%s orders_tab=%s",
+                     order_id, "postgres" if postgres_enabled() else "sheets", TAB_ORDERS)
+        await context.bot.send_message(chat_id=q.from_user.id,
+            text=(f"Không tìm thấy dữ liệu đơn {order_id}.\n"
+                  "Nếu bạn đã chuyển tiền, đừng chuyển thêm. Gửi mã đơn này cho shop để đối chiếu."),
+            reply_markup=main_menu_keyboard())
+        return
     if (order.get("user_id") or "").strip() != str(q.from_user.id):
         await q.answer("⛔ Bạn không có quyền thao tác đơn này.", show_alert=True)
         return

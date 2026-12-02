@@ -70,6 +70,10 @@ python -m unittest discover -s tests -v
 
 ## Deploy Render
 
+QR thanh toan duoc tai thanh PNG tu [nguon QR cua SePay](https://docs.sepay.vn/tao-qr-code-vietqr-dong.html) va upload truc tiep len Telegram. Khong dung duoi `.png` de doan dinh dang anh: Quick Link VietQR co the tra SVG. Luong tao don thuong, slot va doi ma khuyen mai dung chung cach gui QR; neu caption qua dai/loi dinh dang thi thu caption ngan truoc khi chuyen sang link du phong.
+
+Truoc khi giu hang, bot kiem tra cac cot bat buoc cua `ORDERS`. Don duoc luu theo che do `RAW` de giu nguyen timestamp va duoc doc lai xac nhan truoc khi hien QR. Neu ghi don that bai, bot khong yeu cau khach chuyen tien va thu tra hang dang giu. Khi khong tim thay don, log `CONFIRM_ORDER_MISSING` co ma don, backend va ten tab de doi chieu dung noi luu tru; khong tu tao lai hoac danh dau da thanh toan tu mot anh chup.
+
 - Service type: Web Service
 - Build command: `pip install -r requirements.txt`
 - Start command: `python main.py`
