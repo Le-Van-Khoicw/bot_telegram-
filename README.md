@@ -55,6 +55,7 @@ python main.py
 
 - Don chi chuyen sang `DELIVERED` sau khi Telegram gui thanh cong noi dung day du hoac file hang.
 - Khi gui loi, don giu `PAID`. Noi dung hang duoc luu truoc khi gui; lan thu lai dung dung hang da gan cho don do, tu `POOL.sold_order_id`, `FULFILLMENTS` hoac `ORDERS.deliver_text`.
+- Lan giao dau that bai se bao admin; nhung lan tu thu lai hoac webhook lap cua cung giao dich chi ghi log loi, khong gui lai canh bao Telegram. Webhook lap vao don da giao khong phat thong bao moi.
 - Khi chay `python main.py` (hoac FastAPI trong `sepay_webhook.py`), worker bat dau quet sau 15 giay, ke ca sau restart. Chu ky mac dinh `DELIVERY_RETRY_SECONDS=60`; don loi lien tiep se gian cach lan thu lai, toi da 15 phut.
 - Nut kiem tra thanh toan cua khach cung dung luong giao lai nay. Don `PAID` khong duoc huy hoac tra kho boi job het han.
 - Webhook chi tra thanh cong sau khi xu ly; loi luu tru tra HTTP 503 de phia gui co the thu lai. Can dat `SEPAY_API_KEY`; de trong se bi tu choi.

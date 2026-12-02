@@ -77,6 +77,11 @@ async def notify_admins(text: str) -> None:
             logger.warning("notify admin failed admin_id=%s: %s", admin_id, e)
 
 
+async def notify_delivery_failure(text: str, enabled: bool) -> None:
+    if enabled:
+        await notify_admins(text)
+
+
 def kb_after_delivery() -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = [
         [
@@ -879,16 +884,12 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
 
     status = (order.get("status") or "PENDING").upper()
     if status == "DELIVERED":
-        logger.info("Skip status=%s for %s", status, canonical_oid)
-        # ✅ Background notification - không đợi
-        asyncio.create_task(notify_admins(
-            "⚠️ Có giao dịch vào đơn đã đóng\n"
-            f"Order: {canonical_oid}\n"
-            f"Trạng thái hiện tại: {status}\n"
-            f"Số tiền: {money_vnd(amount)}\n"
-            f"TX: {txn_id}\n"
-            f"Nội dung: {desc[:300]}"
-        ))
+        existing_tx = str(order.get("tx_id") or "").strip()
+        if existing_tx == txn_id:
+            logger.info("Skip duplicate payment for delivered order=%s", canonical_oid)
+        else:
+            # Keep duplicate/extra transfer diagnostics without ringing on webhook retries.
+            logger.warning("Payment for delivered order=%s tx_id=%s", canonical_oid, txn_id)
         return
 
     created_at = (order.get("created_at") or "").strip()
@@ -947,7 +948,7 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
                 f"TX: {txn_id}"
             ))
             return
-        if overpaid > AMOUNT_TOLERANCE:
+        if overpaid > AMOUNT_TOLERANCE and not skip_mark_paid:
             logger.warning("Amount overpaid for %s: got=%s need=%s diff=%s", canonical_oid, amount, total_need, overpaid)
             asyncio.create_task(notify_admins(
                 "ℹ️ Khách chuyển dư, hệ thống vẫn giao hàng\n"
@@ -977,10 +978,11 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
             "Đang giao hàng tự động..."
         ))
 
-    await _deliver_paid_order(order, rownum, amount, txn_id)
+    await _deliver_paid_order(order, rownum, amount, txn_id, notify_failures=not skip_mark_paid)
 
 
-async def _deliver_paid_order(order: Dict[str, Any], rownum: int, amount: int, txn_id: str) -> None:
+async def _deliver_paid_order(order: Dict[str, Any], rownum: int, amount: int, txn_id: str,
+                              notify_failures: bool = False) -> None:
     canonical_oid = str(order["order_id"]).strip()
     user_id = int(order["user_id"])
     qr_msg_id_s = str(order.get("qr_msg_id") or "").strip()
@@ -1020,7 +1022,7 @@ async def _deliver_paid_order(order: Dict[str, Any], rownum: int, amount: int, t
                 "delivered_at": "",
                 "deliver_text": order.get("deliver_text") or f"slot_email={email}",
             })
-            asyncio.create_task(notify_admins(
+            asyncio.create_task(notify_delivery_failure(
                 "⚠️ Slot đã thanh toán nhưng gửi tin cho khách thất bại\n"
                 f"Order: {canonical_oid}\n"
                 f"Khách: {user_id}\n"
@@ -1028,6 +1030,7 @@ async def _deliver_paid_order(order: Dict[str, Any], rownum: int, amount: int, t
                 f"Email: {email}\n"
                 f"Số tiền: {money_vnd(amount)}\n"
                 "Trạng thái giữ PAID để admin kiểm tra."
+                , enabled=notify_failures
             ))
             return
         await gs_call(update_order_cells, rownum, {
@@ -1068,7 +1071,7 @@ async def _deliver_paid_order(order: Dict[str, Any], rownum: int, amount: int, t
             {"status": "PAID", "deliver_text": "(POOL_EMPTY)", "delivered_at": ""},
         )
         # ✅ Background notification - không đợi
-        asyncio.create_task(notify_admins(
+        asyncio.create_task(notify_delivery_failure(
             "⚠️ Đơn đã thanh toán nhưng chưa giao được\n"
             f"Order: {canonical_oid}\n"
             f"Khách: {user_id}\n"
@@ -1076,6 +1079,7 @@ async def _deliver_paid_order(order: Dict[str, Any], rownum: int, amount: int, t
             f"SL: {qty}\n"
             f"Số tiền: {money_vnd(amount)}\n"
             "Lý do: Không lấy được item HELD/secret từ POOL."
+            , enabled=notify_failures
         ))
         return
 
@@ -1108,7 +1112,7 @@ async def _deliver_paid_order(order: Dict[str, Any], rownum: int, amount: int, t
             rownum,
             {"status": "PAID", "deliver_text": deliver_text_plain, "delivered_at": ""},
         )
-        asyncio.create_task(notify_admins(
+        asyncio.create_task(notify_delivery_failure(
             "⚠️ Đơn đã thanh toán nhưng gửi hàng cho khách thất bại\n"
             f"Order: {canonical_oid}\n"
             f"Khách: {user_id}\n"
@@ -1116,6 +1120,7 @@ async def _deliver_paid_order(order: Dict[str, Any], rownum: int, amount: int, t
             f"SL: {qty}\n"
             f"Số tiền: {money_vnd(amount)}\n"
             "Trạng thái giữ PAID để admin kiểm tra/gửi lại."
+            , enabled=notify_failures
         ))
         return
 

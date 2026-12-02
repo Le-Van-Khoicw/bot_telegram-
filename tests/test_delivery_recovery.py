@@ -427,6 +427,42 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await shop.checkout_flow(123, product, 1, context))
         self.assertEqual(shop.get_order(OID)["qr_msg_id"], "42")
 
+    async def test_automatic_delivery_failures_do_not_repeat_admin_alerts(self):
+        self.set_order(status="PAID", tx_id="TX-1")
+        self.sender.return_value = False
+        for _ in range(3):
+            await payments.retry_paid_delivery(OID)
+        await asyncio.sleep(0)
+        payments.notify_admins.assert_not_awaited()
+        self.assertEqual(self.order()["status"], "PAID")
+
+    async def test_pool_empty_retries_do_not_repeat_admin_alerts(self):
+        self.set_order(status="PAID", tx_id="TX-1")
+        self.pool.rows.clear()
+        for _ in range(3):
+            await payments.retry_paid_delivery(OID)
+        await asyncio.sleep(0)
+        payments.notify_admins.assert_not_awaited()
+
+    async def test_duplicate_delivered_webhook_does_not_ring(self):
+        self.set_order(status="DELIVERED", tx_id="TX-1")
+        for _ in range(3):
+            await payments.process_payment(self.payload)
+        await asyncio.sleep(0)
+        payments.notify_admins.assert_not_awaited()
+        self.sender.assert_not_awaited()
+
+    async def test_initial_failure_alerts_once_but_webhook_retries_are_quiet(self):
+        self.sender.return_value = False
+        await payments.process_payment(self.payload)
+        await asyncio.sleep(0)
+        initial_alerts = payments.notify_admins.await_count
+        self.assertEqual(initial_alerts, 2)  # payment received + delivery failure
+        for _ in range(3):
+            await payments.process_payment(self.payload)
+        await asyncio.sleep(0)
+        self.assertEqual(payments.notify_admins.await_count, initial_alerts)
+
 
 class QrTests(unittest.IsolatedAsyncioTestCase):
     async def test_qr_url_and_displayed_note_use_same_template(self):
