@@ -12,7 +12,7 @@ from telegram import Update
 
 from admin_dashboard import register_admin_routes
 from bot_shop import build_application, main as start_bot_logic, setup_bot_commands
-from sepay_webhook import process_payment, set_telegram_bot, verify_sepay_auth
+from sepay_webhook import delivery_retry_worker, process_payment, set_telegram_bot, verify_sepay_auth
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MAIN_ORCHESTRATOR")
@@ -21,6 +21,7 @@ app = FastAPI()
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 telegram_app = None
 telegram_webhook_task = None
+delivery_retry_task = None
 PROCESSED_UPDATE_IDS = OrderedDict()
 register_admin_routes(app)
 
@@ -53,10 +54,18 @@ async def handle_sepay_webhook(request: Request):
         raise HTTPException(status_code=401, detail="Unauthorized")
     try:
         payload = await request.json()
-        asyncio.create_task(process_payment(payload))
-        return {"ok": True}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object")
+    try:
+        # Acknowledge only after payment has been persisted/processed.
+        await process_payment(payload)
+    except Exception as exc:
+        logger.exception("Payment webhook failed; request can be retried")
+        raise HTTPException(status_code=503, detail="Payment processing temporarily unavailable") from exc
+    return {"ok": True}
+
 
 
 @app.post("/webhook/sepay")
@@ -190,7 +199,8 @@ async def admin_reset_telegram_webhook(request: Request):
 
 @app.on_event("startup")
 async def startup_telegram_webhook():
-    global telegram_app, telegram_webhook_task
+    global telegram_app, telegram_webhook_task, delivery_retry_task
+    delivery_retry_task = asyncio.create_task(delivery_retry_worker())
     base_url = public_base_url()
     if not base_url:
         logger.info("No public URL configured; Telegram bot will use polling fallback.")
@@ -208,7 +218,14 @@ async def startup_telegram_webhook():
 
 @app.on_event("shutdown")
 async def shutdown_telegram_webhook():
-    global telegram_app, telegram_webhook_task
+    global telegram_app, telegram_webhook_task, delivery_retry_task
+    if delivery_retry_task is not None:
+        delivery_retry_task.cancel()
+        try:
+            await delivery_retry_task
+        except asyncio.CancelledError:
+            pass
+        delivery_retry_task = None
     if telegram_webhook_task is not None:
         telegram_webhook_task.cancel()
         try:

@@ -4,6 +4,9 @@ import re
 import asyncio
 import logging
 import json
+import threading
+import time
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from html import escape as html_escape
 from gspread.cell import Cell
@@ -18,6 +21,7 @@ from google.oauth2.service_account import Credentials
 
 from telegram import Bot, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.constants import ParseMode
+from order_locks import order_lock, skip_busy_order
 from dotenv import load_dotenv
 load_dotenv()
 # =========================
@@ -45,7 +49,7 @@ RES_TAB = os.getenv("RESERVATIONS_TAB", "RESERVATIONS").strip()
 FUL_TAB = os.getenv("FULFILLMENTS_TAB", "FULFILLMENTS").strip()
 SLOT_PARTICIPANTS_TAB = os.getenv("SLOT_PARTICIPANTS_TAB", "SLOT_PARTICIPANTS").strip()
 SUPPORT_TELE_LINK = os.getenv("SUPPORT_TELE_LINK", "https://t.me/khoivancw").strip()
-SHEETS_LOCK = asyncio.Lock()
+SHEETS_LOCK = threading.Lock()
 
 def parse_admin_ids(raw: str) -> set[int]:
     ids: set[int] = set()
@@ -64,11 +68,11 @@ def money_vnd(value: Any) -> str:
 
 
 async def notify_admins(text: str) -> None:
-    if not tg_bot or not ADMIN_IDS:
+    if not _telegram_bot() or not ADMIN_IDS:
         return
     for admin_id in ADMIN_IDS:
         try:
-            await tg_bot.send_message(chat_id=admin_id, text=text, disable_web_page_preview=True)
+            await _telegram_bot().send_message(chat_id=admin_id, text=text, disable_web_page_preview=True)
         except Exception as e:
             logger.warning("notify admin failed admin_id=%s: %s", admin_id, e)
 
@@ -106,7 +110,33 @@ ORDER_ID_REGEX = os.getenv(
 ).strip()
 
 app = FastAPI(title="SePay Webhook AutoDeliver")
+_delivery_worker = None
+
+
+@app.on_event("startup")
+async def start_delivery_worker():
+    global _delivery_worker
+    _delivery_worker = asyncio.create_task(delivery_retry_worker())
+
+
+@app.on_event("shutdown")
+async def stop_delivery_worker():
+    global _delivery_worker
+    if _delivery_worker is not None:
+        _delivery_worker.cancel()
+        try:
+            await _delivery_worker
+        except asyncio.CancelledError:
+            pass
+        _delivery_worker = None
+
 tg_bot: Optional[Bot] = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
+_delivery_bot: ContextVar[Optional[Bot]] = ContextVar("delivery_bot", default=None)
+
+
+def _telegram_bot() -> Optional[Bot]:
+    # A polling callback must use its own loop's client, not the webhook client.
+    return _delivery_bot.get() or tg_bot
 
 
 def set_telegram_bot(bot: Bot) -> None:
@@ -124,6 +154,7 @@ ws_res = None
 ws_ful = None
 _HEADERS_CACHE: Dict[str, Dict[str, int]] = {}
 
+@skip_busy_order
 def release_hold_by_order(order_id: str, mark_status: str = "EXPIRED") -> int:
     """
     POOL: HELD + hold_order_id=order_id -> READY (xóa hold fields)
@@ -131,6 +162,9 @@ def release_hold_by_order(order_id: str, mark_status: str = "EXPIRED") -> int:
     ORDERS: status = mark_status
     """
     init_gsheet()
+    order, _, _ = get_order_by_id(order_id)
+    if order and str(order.get("status") or "").upper() != "PENDING":
+        return 0
 
     # ----- POOL -----
     pool_vals = ws_pool.get_all_values()
@@ -190,6 +224,9 @@ def release_hold_by_order(order_id: str, mark_status: str = "EXPIRED") -> int:
     except Exception:
         pass
 
+    order, rownum, _ = get_order_by_id(order_id)
+    if order and rownum:
+        update_order_cells(rownum, {"status": mark_status})
     return released
 
 def parse_dt(s: str) -> Optional[datetime]:
@@ -213,8 +250,8 @@ def now_str() -> str:
 
 def verify_sepay_auth(request: Request) -> bool:
     if not SEPAY_API_KEY:
-        logger.warning("⚠️ SEPAY_API_KEY not set, allowing all requests")
-        return True
+        logger.error("SEPAY_API_KEY not set; rejecting payment webhook")
+        return False
 
     # SePay có thể gửi nhiều dạng header
     auth = (
@@ -565,8 +602,14 @@ def append_fulfillment_rows(order_id: str, items: List[Dict[str, str]], delivere
         if c is not None:
             row[c] = "" if val is None else str(val)
 
+    existing = {str(item.get("item_id") or item.get("secret") or "")
+                for item in get_fulfillment_items(order_id)}
     rows: List[List[str]] = []
     for it in items:
+        key = str(it.get("item_id") or it.get("secret") or "")
+        if key in existing:
+            continue
+        existing.add(key)
         row = make_row()
         put(row, "order_id", order_id)
         put(row, "item_id", it.get("item_id", ""))
@@ -656,8 +699,10 @@ async def gs_call(fn, *args, **kwargs):
         if delay:
             await asyncio.sleep(delay)
         try:
-            async with SHEETS_LOCK:
-                return await asyncio.to_thread(fn, *args, **kwargs)
+            def call_locked():
+                with SHEETS_LOCK:
+                    return fn(*args, **kwargs)
+            return await asyncio.to_thread(call_locked)
         except APIError as exc:
             last_exc = exc
             msg = str(exc)
@@ -676,10 +721,10 @@ async def gs_call(fn, *args, **kwargs):
 
 
 async def edit_text_safe(user_id: int, msg_id: int, text: str, kb: InlineKeyboardMarkup):
-    if not tg_bot:
+    if not _telegram_bot():
         return
     try:
-        await tg_bot.edit_message_text(
+        await _telegram_bot().edit_message_text(
             chat_id=user_id,
             message_id=msg_id,
             text=text,
@@ -692,10 +737,10 @@ async def edit_text_safe(user_id: int, msg_id: int, text: str, kb: InlineKeyboar
 
 
 async def edit_caption_safe(user_id: int, msg_id: int, caption: str, kb: InlineKeyboardMarkup):
-    if not tg_bot:
+    if not _telegram_bot():
         return
     try:
-        await tg_bot.edit_message_caption(
+        await _telegram_bot().edit_message_caption(
             chat_id=user_id,
             message_id=msg_id,
             caption=caption,
@@ -713,11 +758,11 @@ async def edit_checkout_safe(user_id: int, msg_id: int, text: str, kb: InlineKey
 
 
 async def send_delivery_message(user_id: int, order_id: str, stock_code: str, qty: int, secrets: List[str]) -> bool:
-    if not tg_bot:
+    if not _telegram_bot():
         return False
 
-    # clean + tránh vỡ Markdown
-    cleaned = [(s or "").replace("`", "'").strip() for s in secrets if (s or "").strip()]
+    # Preserve credentials exactly; the message formatter escapes HTML.
+    cleaned = [(s or "").strip() for s in secrets if (s or "").strip()]
 
     # File txt: mỗi account cách nhau 2 dòng + separator
     lines_plain: List[str] = []
@@ -747,7 +792,7 @@ async def send_delivery_message(user_id: int, order_id: str, stock_code: str, qt
     try:
         for start in range(0, len(direct_text), 3800):
             chunk = direct_text[start:start + 3800]
-            await tg_bot.send_message(
+            await _telegram_bot().send_message(
                 chat_id=user_id,
                 text=chunk,
                 parse_mode=ParseMode.HTML if len(direct_text) <= 3800 else None,
@@ -774,7 +819,7 @@ async def send_delivery_message(user_id: int, order_id: str, stock_code: str, qt
             "🔐 Nếu là tài khoản, vui lòng đổi mật khẩu ngay sau khi đăng nhập.\n\n"
             "❗ Nếu tài khoản lỗi/không đăng nhập được hoặc có vấn đề, hãy bấm Hỗ trợ bên dưới."
 )
-        await tg_bot.send_document(
+        await _telegram_bot().send_document(
             chat_id=user_id,
             document=bio,
             caption=caption_doc,
@@ -796,10 +841,13 @@ def parse_sepay_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def process_payment(payload: Dict[str, Any]) -> None:
-    try:
+    info = parse_sepay_payload(payload)
+    order_id = extract_order_id(info["description"])
+    if not order_id:
+        return
+    async with order_lock(order_id):
+        # Propagate storage failures so the HTTP endpoint returns a retryable error.
         await _process_payment(payload)
-    except Exception as exc:
-        logger.exception("process_payment failed after retries: %s", exc)
 
 
 async def _process_payment(payload: Dict[str, Any]) -> None:
@@ -823,15 +871,14 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
     # 1) tim order trong ORDERS truc tiep bang extracted
     order, rownum, err = await gs_call(get_order_by_id, extracted)
     if not order or not rownum:
-        logger.warning("ORDER_NOT_FOUND | extracted=%s | err=%s", extracted, err)
-        return
+        raise RuntimeError(f"Payment order not found: {extracted} ({err})")
     logger.info("ORDER_FOUND | rownum=%s | status=%s | total=%s", rownum, order.get("status"), order.get("total"))
 
     # ✅ canonical_oid: lấy đúng order_id như trong sheet (có thể có '-')
     canonical_oid = (order.get("order_id") or extracted).strip()
 
     status = (order.get("status") or "PENDING").upper()
-    if status in ("DELIVERED", "CANCELLED", "EXPIRED"):
+    if status == "DELIVERED":
         logger.info("Skip status=%s for %s", status, canonical_oid)
         # ✅ Background notification - không đợi
         asyncio.create_task(notify_admins(
@@ -930,6 +977,16 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
             "Đang giao hàng tự động..."
         ))
 
+    await _deliver_paid_order(order, rownum, amount, txn_id)
+
+
+async def _deliver_paid_order(order: Dict[str, Any], rownum: int, amount: int, txn_id: str) -> None:
+    canonical_oid = str(order["order_id"]).strip()
+    user_id = int(order["user_id"])
+    qr_msg_id_s = str(order.get("qr_msg_id") or "").strip()
+    stock_code = str(order.get("stock_code") or "").strip()
+    qty = int(order.get("qty") or 1)
+
     if stock_code.upper().startswith("SLOT"):
         delivered_at = now_str()
         try:
@@ -940,9 +997,9 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
         slot_id = stock_code.split(":", 1)[1] if ":" in stock_code else stock_code
         email = (participant or {}).get("email") or (order.get("deliver_text") or "").replace("slot_email=", "")
         slot_sent_ok = False
-        if tg_bot:
+        if _telegram_bot():
             try:
-                await tg_bot.send_message(
+                await _telegram_bot().send_message(
                     chat_id=user_id,
                     text=(
                         "✅ Đã ghi nhận thanh toán slot.\n\n"
@@ -991,11 +1048,7 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
 
     # 3) take HELD -> SOLD and get secrets.
     #    If this is a webhook retry after a previous send failure, reuse fulfillment rows.
-    items = await gs_call(pool_take_held_and_mark_sold, canonical_oid)
-    reused_fulfillment = False
-    if not items:
-        items = await gs_call(get_fulfillment_items, canonical_oid)
-        reused_fulfillment = bool(items)
+    items = await gs_call(recover_delivery_items, order)
 
     secrets = [
         (it.get("secret") or "").strip()
@@ -1004,7 +1057,7 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
     ]
 
     # ✅ Fix3: không lấy được HELD/secret => KHÔNG DELIVERED
-    if not items or not secrets:
+    if len(items) != qty or len(secrets) != qty:
         logger.warning(
             "FIX3: No items/secrets from POOL for order=%s | items=%s | secrets=%s. Keep status=PAID",
             canonical_oid, len(items), len(secrets)
@@ -1030,11 +1083,15 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
     deliver_text_plain = "\n".join([f"{i}) {s}" for i, s in enumerate(secrets, start=1)])
 
     # 4) write fulfillments (optional) - dùng canonical_oid
-    if not reused_fulfillment:
-        try:
-            await gs_call(append_fulfillment_rows, canonical_oid, items, delivered_at)
-        except Exception:
-            pass
+    try:
+        await gs_call(append_fulfillment_rows, canonical_oid, items, delivered_at)
+    except Exception:
+        logger.exception("Fulfillment backup failed order=%s; POOL remains recoverable", canonical_oid)
+
+    # Persist the complete delivery before contacting Telegram.
+    await gs_call(update_order_cells, rownum, {
+        "status": "PAID", "deliver_text": deliver_text_plain, "delivered_at": "",
+    })
 
     # 5) send delivery message (gửi file)
     sent_ok = False
@@ -1071,9 +1128,9 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
             if promo_code:
                 await shop.gs_call(shop.mark_promo_award_used, user_id, promo_code, canonical_oid)
             awarded_promos = await shop.gs_call(shop.award_promotions_for_user, user_id)
-            if tg_bot:
+            if _telegram_bot():
                 for award in awarded_promos:
-                    await tg_bot.send_message(
+                    await _telegram_bot().send_message(
                         chat_id=user_id,
                         text=(
                             "🎁 *Bạn vừa nhận mã khuyến mãi!*\n\n"
@@ -1090,10 +1147,10 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
     asyncio.create_task(promo_after_delivery())
 
     # 7) nếu gửi OK thì xoá QR; nếu không thì chỉ edit lại caption
-    if qr_msg_id_s.isdigit() and tg_bot:
+    if qr_msg_id_s.isdigit() and _telegram_bot():
         if sent_ok:
             try:
-                await tg_bot.delete_message(chat_id=user_id, message_id=int(qr_msg_id_s))
+                await _telegram_bot().delete_message(chat_id=user_id, message_id=int(qr_msg_id_s))
             except Exception as e:
                 logger.warning("delete qr message failed (order=%s, msg_id=%s): %s", canonical_oid, qr_msg_id_s, e)
                 try:
@@ -1129,6 +1186,99 @@ async def _process_payment(payload: Dict[str, Any]) -> None:
     ))
 
     logger.info("DELIVERED ok: %s user=%s qty=%s secrets=%s", canonical_oid, user_id, qty, len(secrets))
+
+
+def get_sold_items(order_id: str) -> List[Dict[str, str]]:
+    init_gsheet()
+    values = ws_pool.get_all_values()
+    if not values:
+        return []
+    headers = [str(key).strip().lower() for key in values[0]]
+    # gspread.get_all_records() may convert numeric passwords and lose leading zeros.
+    rows = [dict(zip(headers, row)) for row in values[1:]]
+    return [
+        {key: str(row.get(key) or "").strip() for key in ("item_id", "stock_code", "secret")}
+        for row in rows
+        if str(row.get("status") or "").upper() == "SOLD"
+        and norm_oid(str(row.get("sold_order_id") or "")) == norm_oid(order_id)
+    ]
+
+
+def recover_delivery_items(order: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Recover only stock already assigned to this order; never take new READY stock."""
+    order_id = str(order["order_id"])
+    qty = int(order.get("qty") or 1)
+    items = get_sold_items(order_id)
+    if not items:
+        items = get_fulfillment_items(order_id)
+    if not items:
+        # Older versions could save ORDERS.deliver_text without a fulfillment row.
+        lines = str(order.get("deliver_text") or "").strip().splitlines()
+        matches = [re.fullmatch(r"\d+\) (.+)", line) for line in lines]
+        if len(matches) == qty and all(matches):
+            items = [{"item_id": "", "stock_code": str(order.get("stock_code") or ""),
+                      "secret": match.group(1)} for match in matches]
+    if len(items) < qty:
+        items += pool_take_held_and_mark_sold(order_id)
+    unique = {}
+    for item in items:
+        key = item.get("item_id") or item.get("secret")
+        unique.setdefault(key, item)
+    return list(unique.values())
+
+
+async def retry_paid_delivery(order_id: str, bot: Optional[Bot] = None) -> bool:
+    token = _delivery_bot.set(bot)
+    try:
+        async with order_lock(order_id):
+            order, rownum, _ = await gs_call(get_order_by_id, order_id)
+            if not order or not rownum:
+                return False
+            if str(order.get("status") or "").upper() == "DELIVERED":
+                return True
+            if str(order.get("status") or "").upper() != "PAID":
+                return False
+            await _deliver_paid_order(order, rownum, int(order.get("total") or 0), str(order.get("tx_id") or ""))
+            updated, _, _ = await gs_call(get_order_by_id, order_id)
+            return bool(updated and str(updated.get("status") or "").upper() == "DELIVERED")
+    finally:
+        _delivery_bot.reset(token)
+
+
+def paid_order_ids() -> List[str]:
+    init_gsheet()
+    return [str(row.get("order_id") or "").strip() for row in ws_orders.get_all_records()
+            if str(row.get("status") or "").upper() == "PAID" and row.get("order_id")]
+
+
+async def delivery_retry_worker() -> None:
+    # PAID orders are the durable queue, restored automatically after restarts.
+    interval = max(10, int(os.getenv("DELIVERY_RETRY_SECONDS", "60")))
+    retries = {}
+    await asyncio.sleep(15)
+    while True:
+        try:
+            order_ids = await gs_call(paid_order_ids)
+            retries = {oid: value for oid, value in retries.items() if oid in order_ids}
+            for order_id in order_ids:
+                failures, next_at = retries.get(order_id, (0, 0))
+                if time.monotonic() < next_at:
+                    continue
+                delivered = False
+                try:
+                    delivered = await retry_paid_delivery(order_id)
+                except Exception:
+                    logger.exception("Delivery recovery failed order=%s", order_id)
+                if delivered:
+                    retries.pop(order_id, None)
+                else:
+                    delay = min(900, interval * (2 ** min(failures, 5)))
+                    retries[order_id] = (failures + 1, time.monotonic() + delay)
+        except Exception:
+            logger.exception("Unable to scan PAID orders")
+        await asyncio.sleep(interval)
+
+
 def get_all_pending_orders() -> List[Tuple[int, Dict[str, Any]]]:
     """
     Return list of (rownum, order_dict) for PENDING orders.
@@ -1187,19 +1337,16 @@ async def expire_scan_once() -> Dict[str, Any]:
         rel = await gs_call(release_hold_by_order, oid, "EXPIRED")
         released_total += int(rel or 0)
 
-        # 2) set order EXPIRED
-        await gs_call(update_order_cells, rownum, {
-            "status": "EXPIRED",
-            "deliver_text": f"(AUTO_EXPIRED_{ORDER_TTL_SECONDS}s)",
-            "delivered_at": "",
-        })
+        current, _, _ = await gs_call(get_order_by_id, oid)
+        if not current or str(current.get("status") or "").upper() != "EXPIRED":
+            continue
 
         # 3) best-effort xoá QR
         user_id_s = (order.get("user_id") or "").strip()
         qr_msg_id_s = (order.get("qr_msg_id") or "").strip()
-        if tg_bot and user_id_s.isdigit() and qr_msg_id_s.isdigit():
+        if _telegram_bot() and user_id_s.isdigit() and qr_msg_id_s.isdigit():
             try:
-                await tg_bot.delete_message(chat_id=int(user_id_s), message_id=int(qr_msg_id_s))
+                await _telegram_bot().delete_message(chat_id=int(user_id_s), message_id=int(qr_msg_id_s))
             except Exception:
                 pass
 
@@ -1231,8 +1378,15 @@ async def sepay_webhook(request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
-    asyncio.create_task(process_payment(payload))  # ✅ chạy thật sự
-    return {"ok": True, "queued": True}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object")
+    try:
+        await process_payment(payload)
+    except Exception as exc:
+        logger.exception("Payment webhook failed; request can be retried")
+        raise HTTPException(status_code=503, detail="Payment processing temporarily unavailable") from exc
+    return {"ok": True}
+
 
 
 @app.get("/")

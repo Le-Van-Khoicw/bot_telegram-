@@ -5,6 +5,7 @@ import logging
 import random
 import string
 import asyncio
+import threading
 import time
 import math
 import base64
@@ -44,8 +45,9 @@ from telegram.ext import (
 )
 from telegram.helpers import escape_markdown
 
+from order_locks import skip_busy_order
 from mail_reader import MailReaderError, read_inbox_messages
-SHEETS_LOCK = asyncio.Lock()
+SHEETS_LOCK = threading.Lock()
 HANGVE_LOCK = asyncio.Lock()
 STOCK_NOTIFY_LOCK = asyncio.Lock()
 # ================== LOGGING ==================
@@ -308,8 +310,10 @@ async def gs_call(fn, *args, **kwargs):
         if delay:
             await asyncio.sleep(delay)
         try:
-            async with SHEETS_LOCK:
-                return await asyncio.to_thread(fn, *args, **kwargs)
+            def call_locked():
+                with SHEETS_LOCK:
+                    return fn(*args, **kwargs)
+            return await asyncio.to_thread(call_locked)
         except APIError as exc:
             last_exc = exc
             msg = str(exc)
@@ -1824,6 +1828,7 @@ def reserve_items_from_pool(
     invalidate_stock_cache()
     return [item for _, item in selected]
 
+@skip_busy_order
 def release_hold_by_order(order_id: str, mark_status: str) -> int:
     """
     Trả kho: POOL HELD -> READY nếu hold_order_id=order_id
@@ -1831,6 +1836,9 @@ def release_hold_by_order(order_id: str, mark_status: str) -> int:
     + ORDERS.status = mark_status
     """
     init_sheets()
+    order = get_order(order_id)
+    if order and str(order.get("status") or "").upper() != "PENDING":
+        return 0
 
     pool_vals = _ws_pool.get_all_values()
     if not pool_vals or len(pool_vals) < 2:
@@ -1884,59 +1892,22 @@ def release_hold_by_order(order_id: str, mark_status: str) -> int:
 
 
 def release_expired_held_items_from_pool() -> int:
-    """Trả READY các item HELD đã quá hạn, kể cả khi order/job bị kẹt."""
+    """Expire holds through the guarded order path; never release PAID stock."""
     init_sheets()
-
-    pool_vals = _ws_pool.get_all_values()
-    if not pool_vals or len(pool_vals) < 2:
-        return 0
-
-    ph = {str(h).strip().lower(): i for i, h in enumerate(pool_vals[0], start=1)}
-    c_status = ph.get("status")
-    c_hold_oid = ph.get("hold_order_id")
-    c_hold_at = ph.get("hold_at")
-    c_hold_exp = ph.get("hold_expires_at")
-    if not c_status:
-        return 0
-
-    now = now_dt()
-    cells: List[Cell] = []
-    released = 0
-
-    for rownum in range(2, len(pool_vals) + 1):
-        row = pool_vals[rownum - 1]
-        st = row[c_status - 1].strip().upper() if c_status - 1 < len(row) else ""
-        if st != "HELD":
+    orders = set()
+    for row in get_all_records(_ws_pool):
+        if str(row.get("status") or "").upper() != "HELD":
             continue
+        order_id = str(row.get("hold_order_id") or "").strip()
+        expires_at = parse_dt(str(row.get("hold_expires_at") or ""))
+        held_at = parse_dt(str(row.get("hold_at") or ""))
+        expired = bool(expires_at and expires_at <= now_dt())
+        if not expires_at and held_at:
+            expired = held_at + timedelta(seconds=ORDER_TTL_SECONDS) <= now_dt()
+        if order_id and expired:
+            orders.add(order_id)
+    return sum(release_hold_by_order(oid, "EXPIRED") for oid in orders)
 
-        expired = False
-        if c_hold_exp:
-            exp_s = row[c_hold_exp - 1].strip() if c_hold_exp - 1 < len(row) else ""
-            exp_dt = parse_dt(exp_s)
-            expired = bool(exp_dt and exp_dt <= now)
-
-        if not expired and c_hold_at:
-            hold_s = row[c_hold_at - 1].strip() if c_hold_at - 1 < len(row) else ""
-            hold_dt = parse_dt(hold_s)
-            expired = bool(hold_dt and (hold_dt + timedelta(seconds=ORDER_TTL_SECONDS)) <= now)
-
-        if not expired:
-            continue
-
-        cells.append(Cell(rownum, c_status, "READY"))
-        if c_hold_oid:
-            cells.append(Cell(rownum, c_hold_oid, ""))
-        if c_hold_at:
-            cells.append(Cell(rownum, c_hold_at, ""))
-        if c_hold_exp:
-            cells.append(Cell(rownum, c_hold_exp, ""))
-        released += 1
-
-    if cells:
-        _ws_pool.update_cells(cells, value_input_option="USER_ENTERED")
-        invalidate_stock_cache()
-
-    return released
 
 def mark_sold_and_get_secrets(order_id: str) -> List[Dict[str, str]]:
     """
@@ -3321,6 +3292,9 @@ async def ttl_job(context: ContextTypes.DEFAULT_TYPE):
         return
 
     released = await gs_call(release_hold_by_order, order_id, "EXPIRED")
+    current = await gs_call(get_order, order_id)
+    if not current or str(current.get("status") or "").upper() != "EXPIRED":
+        return
 
     qr_msg_id = (order.get("qr_msg_id") or "").strip()
     if qr_msg_id.isdigit():
@@ -3792,43 +3766,19 @@ async def confirm_paid(update: Update, context: ContextTypes.DEFAULT_TYPE, order
     status = (order.get("status", "") or "PENDING").upper()
     stock_code = (order.get("stock_code") or "").strip()
 
-    if stock_code.upper().startswith("SLOT") and status == "PAID":
-        delivered_at = now_str()
+    if status == "PAID":
+        from sepay_webhook import retry_paid_delivery
         try:
-            participant = await gs_call(mark_slot_participant_paid, order_id, delivered_at)
-        except Exception as exc:
-            logger.warning("mark slot participant skipped order=%s: %s", order_id, exc)
-            participant = None
-        await gs_call(set_order_fields, order_id, {
-            "status": "DELIVERED",
-            "delivered_at": delivered_at,
-            "deliver_text": order.get("deliver_text") or "(SLOT_PAID)",
-        })
-        slot_id = stock_code.split(":", 1)[1] if ":" in stock_code else stock_code
-        email = (participant or {}).get("email") or (order.get("deliver_text") or "").replace("slot_email=", "")
-        text = (
-            "✅ *ĐÃ GHI NHẬN MUA SLOT*\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"🧾 *Mã đơn:* `{order_id}`\n"
-            f"🎟 *Slot:* `{escape_markdown(slot_id, version=1)}`\n"
-            f"📧 *Email:* `{escape_markdown(email, version=1)}`\n\n"
-            "Admin sẽ thêm email của bạn vào slot và liên hệ khi xong."
-        )
-        try:
-            await q.edit_message_caption(caption=text, parse_mode="Markdown", reply_markup=checkout_keyboard_done())
+            delivered = await retry_paid_delivery(order_id, bot=context.bot)
         except Exception:
-            await context.bot.send_message(chat_id=q.from_user.id, text=text, parse_mode="Markdown", reply_markup=main_menu_keyboard())
-        await notify_admins(
-            context,
-            (
-                "🎟 *Slot đã thanh toán*\n"
-                f"Order: `{escape_markdown(order_id, version=2)}`\n"
-                f"Slot: `{escape_markdown(slot_id, version=2)}`\n"
-                f"Email: `{escape_markdown(email, version=2)}`\n"
-                f"Khách: `{q.from_user.id}`\n"
-                f"Lúc: `{escape_markdown(delivered_at, version=2)}`"
-            ),
-        )
+            logger.exception("Customer delivery retry failed order=%s", order_id)
+            delivered = False
+        if not delivered:
+            await context.bot.send_message(
+                chat_id=q.from_user.id,
+                text="⏳ Đã ghi nhận thanh toán. Hệ thống đang thử giao lại; nếu cần hỗ trợ, gửi mã đơn cho admin.",
+                reply_markup=main_menu_keyboard(),
+            )
         return
 
     # Nếu chưa PAID -> thông báo kiểm tra
@@ -3962,156 +3912,6 @@ async def confirm_paid(update: Update, context: ContextTypes.DEFAULT_TYPE, order
         )
         return
 
-    # ================== GIAO HÀNG khi status=PAID ==================
-    items = await gs_call(mark_sold_and_get_secrets, order_id)
-    # Fallback: nếu không tìm thấy HELD nhưng fulfillments đã có -> coi như delivered và resend
-    if not items:
-        secrets = await gs_call(get_fulfillment_secrets, order_id)
-        if secrets:
-            await gs_call(set_order_fields, order_id, {"status": "DELIVERED"})
-            return await confirm_paid(update, context, order_id)
-
-        await context.bot.send_message(
-            chat_id=q.from_user.id,
-            text="❌ Không tìm thấy item HELD để giao (POOL).",
-            reply_markup=main_menu_keyboard(),
-        )
-        return
-
-
-    delivered_at = now_str()
-
-    secrets_plain = []
-    secrets_md = []
-    for i, it in enumerate(items, start=1):
-        sec = _safe_secret(it.get("secret", ""))
-        if not sec:
-            continue
-        secrets_plain.append(f"{i}) {sec}")
-        secrets_md.append(f"{i}) `{sec}`")
-
-    deliver_text_plain = "\n".join(secrets_plain) if secrets_plain else "(trống)"
-    deliver_text_md = "\n".join(secrets_md) if secrets_md else "(trống)"
-
-    await gs_call(append_fulfillments_bulk, order_id, items, delivered_at)
-
-    await gs_call(set_order_fields, order_id, {
-        "status": "DELIVERED",
-        "delivered_at": delivered_at,
-        "deliver_text": deliver_text_plain
-    })
-    promo_code = str(order.get("promo_code") or "").strip()
-    if promo_code:
-        await gs_call(mark_promo_award_used, q.from_user.id, promo_code, order_id)
-    awarded_promos = await gs_call(award_promotions_for_user, q.from_user.id)
-
-    # stop countdown job
-    remove_jobs_by_prefix(context.application, f"countdown_{order_id}")
-
-    # edit checkout message -> best effort
-    delivered_caption = (
-        "✅ *ĐÃ GIAO HÀNG*\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🧾 *Mã đơn:* `{order_id}`\n"
-        f"📦 *SP:* `{stock_code}`\n"
-        f"⏱ *Thời gian:* {delivered_at}\n\n"
-        "📩 Mình đã gửi thông tin nhận được ở tin nhắn bên dưới."
-    )
-    try:
-        await q.edit_message_caption(caption=delivered_caption, parse_mode="Markdown", reply_markup=checkout_keyboard_done())
-    except Exception:
-        try:
-            await q.edit_message_text(text=delivered_caption, parse_mode="Markdown", reply_markup=checkout_keyboard_done())
-        except Exception:
-            pass
-
-    qty_val = normalize_int(order.get("qty"), len(secrets_plain) if secrets_plain else len(items))
-
-    await notify_admins(
-        context,
-        (
-            "✅ *Đơn đã giao thành công*\n"
-            f"Order: `{escape_markdown(order_id, version=2)}`\n"
-            f"Khách: `{q.from_user.id}`\n"
-            f"Stock: `{escape_markdown(stock_code, version=2)}`\n"
-            f"SL: `{qty_val}`\n"
-            f"Tổng: *{escape_markdown(money_vnd(order.get('total')), version=2)}*\n"
-            f"Giao lúc: `{escape_markdown(delivered_at, version=2)}`"
-        ),
-    )
-
-    # >=5 -> gửi file + preview
-    if qty_val >= 5 or len(secrets_plain) >= 5:
-        preview_n = 2
-        preview_md = "\n".join(secrets_md[:preview_n]) if secrets_md else "(trống)"
-        more_count = max(0, len(secrets_md) - preview_n)
-
-        direct_text = delivery_copy_message(
-            "✅ MUA HÀNG THÀNH CÔNG",
-            order_id,
-            stock_code,
-            qty_val,
-            delivered_at,
-            secrets_plain,
-        )
-        for start in range(0, len(direct_text), 3800):
-            chunk = direct_text[start:start + 3800]
-            await context.bot.send_message(
-                chat_id=q.from_user.id,
-                text=chunk,
-                parse_mode=ParseMode.HTML if len(direct_text) <= 3800 else None,
-                reply_markup=main_menu_keyboard() if start + 3800 >= len(direct_text) else None,
-                disable_web_page_preview=True,
-            )
-
-        content = (
-            f"ORDER: {order_id}\n"
-            f"PRODUCT: {stock_code}\n"
-            f"QTY: {qty_val}\n"
-            f"DELIVERED_AT: {delivered_at}\n"
-            "====================\n"
-            + deliver_text_plain +
-            "\n"
-        )
-        bio = io.BytesIO(content.encode("utf-8"))
-        bio.name = f"{order_id}.txt"
-
-        await context.bot.send_document(
-            chat_id=q.from_user.id,
-            document=bio,
-            caption=(
-                "✅ *MUA HÀNG THÀNH CÔNG*\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                f"🧾 *Mã đơn:* `{order_id}`\n"
-                f"📦 *SP:* `{stock_code}`\n"
-                f"🔢 *SL:* *{qty_val}*\n\n"
-                "👀 *Preview (1–2 dòng):*\n"
-                f"{preview_md}\n"
-                f"{'…' if more_count > 0 else ''}\n\n"
-                "📎 *File .txt dự phòng, nội dung đầy đủ đã gửi ở tin nhắn phía trên*.\n"
-                "🔐 *Lấy OTP:* copy đơn vừa mua ở tin nhắn trên rồi dán thẳng vào bot.\n"
-                "🔐 Nếu là tài khoản, vui lòng *đổi mật khẩu ngay* sau khi đăng nhập."
-            ),
-            parse_mode="Markdown",
-            reply_markup=main_menu_keyboard(),
-        )
-        await send_awarded_promos(context, q.from_user.id, awarded_promos)
-        return
-
-    await context.bot.send_message(
-        chat_id=q.from_user.id,
-        text=delivery_copy_message(
-            "✅ MUA HÀNG THÀNH CÔNG",
-            order_id,
-            stock_code,
-            qty_val,
-            delivered_at,
-            secrets_plain,
-        ),
-        parse_mode=ParseMode.HTML,
-        reply_markup=main_menu_keyboard(),
-    )
-    await send_awarded_promos(context, q.from_user.id, awarded_promos)
 
 async def cancel_order(update: Update, context: ContextTypes.DEFAULT_TYPE, order_id: str):
     q = update.callback_query
@@ -4127,11 +3927,15 @@ async def cancel_order(update: Update, context: ContextTypes.DEFAULT_TYPE, order
         return
 
     st = (order.get("status") or "PENDING").upper()
-    if st in ("DELIVERED",):
-        await context.bot.send_message(chat_id=q.from_user.id, text="✅ Đơn đã giao, không thể huỷ.", reply_markup=main_menu_keyboard())
+    if st != "PENDING":
+        await context.bot.send_message(chat_id=q.from_user.id, text="Đơn đã thanh toán hoặc đã đóng, không thể huỷ.", reply_markup=main_menu_keyboard())
         return
 
     released = await gs_call(release_hold_by_order,order_id, "CANCELLED")
+    current = await gs_call(get_order, order_id)
+    if not current or str(current.get("status") or "").upper() != "CANCELLED":
+        await context.bot.send_message(chat_id=q.from_user.id, text="Đơn đang được xử lý thanh toán, vui lòng kiểm tra lại.")
+        return
 
     qr_msg_id = (order.get("qr_msg_id") or "").strip()
     if qr_msg_id.isdigit():
@@ -4187,6 +3991,9 @@ async def release_overdue_pending_job(context: ContextTypes.DEFAULT_TYPE):
             continue
 
         released = await gs_call(release_hold_by_order, order_id, "EXPIRED")
+        current = await gs_call(get_order, order_id)
+        if not current or str(current.get("status") or "").upper() != "EXPIRED":
+            continue
         expired_count += 1
         released_total += released
         remove_jobs_by_prefix(context.application, f"countdown_{order_id}")

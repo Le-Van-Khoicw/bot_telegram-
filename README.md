@@ -51,6 +51,23 @@ pip install -r requirements.txt
 python main.py
 ```
 
+## Tu dong giao lai don da thanh toan
+
+- Don chi chuyen sang `DELIVERED` sau khi Telegram gui thanh cong noi dung day du hoac file hang.
+- Khi gui loi, don giu `PAID`. Noi dung hang duoc luu truoc khi gui; lan thu lai dung dung hang da gan cho don do, tu `POOL.sold_order_id`, `FULFILLMENTS` hoac `ORDERS.deliver_text`.
+- Khi chay `python main.py` (hoac FastAPI trong `sepay_webhook.py`), worker bat dau quet sau 15 giay, ke ca sau restart. Chu ky mac dinh `DELIVERY_RETRY_SECONDS=60`; don loi lien tiep se gian cach lan thu lai, toi da 15 phut.
+- Nut kiem tra thanh toan cua khach cung dung luong giao lai nay. Don `PAID` khong duoc huy hoac tra kho boi job het han.
+- Webhook chi tra thanh cong sau khi xu ly; loi luu tru tra HTTP 503 de phia gui co the thu lai. Can dat `SEPAY_API_KEY`; de trong se bi tu choi.
+- Tien vao don da het han/huy van duoc ghi nhan `PAID` neu hop le. Neu hang da tra kho, he thong bao admin xu ly; khong tu lay hang moi hoac hang cua don khac.
+
+Chay **mot process / mot instance** cho moi cua hang: khoa chong giao dong thoi hien tai dung chung giua webhook va polling trong mot process. Chua ho tro nhieu worker/replica. Neu Telegram da nhan hang nhung server dung truoc khi luu `DELIVERED`, khach co the nhan lai cung noi dung o lan thu tiep theo.
+
+Kiem tra offline, khong gui tin hay sua du lieu that:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 ## Deploy Render
 
 - Service type: Web Service
