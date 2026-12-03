@@ -75,6 +75,8 @@ QR thanh toan duoc tai thanh PNG tu [nguon QR cua SePay](https://docs.sepay.vn/t
 
 Truoc khi giu hang, bot kiem tra cac cot bat buoc cua `ORDERS`. Don duoc luu theo che do `RAW` de giu nguyen timestamp va duoc doc lai xac nhan truoc khi hien QR. Neu ghi don that bai, bot khong yeu cau khach chuyen tien va thu tra hang dang giu. Khi khong tim thay don, log `CONFIRM_ORDER_MISSING` co ma don, backend va ten tab de doi chieu dung noi luu tru; khong tu tao lai hoac danh dau da thanh toan tu mot anh chup.
 
+Khi them don tren Sheets, `table_range=A1` neo thao tac vao bang header chinh, tranh Google tu chon bang du lieu rac o cot xa ben phai. Log `ORDER_WRITE_LOCATION` ghi dia chi duoc Google tra ve. Worker quet `PAID` bo qua cot khong co ten, khong dung `get_all_records()` vi ham nay bao loi khi co nhieu header trong. Ban sua khong tu di chuyen hay xoa cac don cu da bi ghi lech cot.
+
 - Service type: Web Service
 - Build command: `pip install -r requirements.txt`
 - Start command: `python main.py`

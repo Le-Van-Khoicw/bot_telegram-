@@ -1252,8 +1252,20 @@ async def retry_paid_delivery(order_id: str, bot: Optional[Bot] = None) -> bool:
 
 def paid_order_ids() -> List[str]:
     init_gsheet()
-    return [str(row.get("order_id") or "").strip() for row in ws_orders.get_all_records()
-            if str(row.get("status") or "").upper() == "PAID" and row.get("order_id")]
+    values = ws_orders.get_all_values()
+    if not values:
+        return []
+    # get_all_records rejects repeated blank headers when stray data expands
+    # the used range. Empty columns are not business fields.
+    headers = {str(name).strip().lower(): index for index, name in enumerate(values[0])
+               if str(name).strip()}
+    if "order_id" not in headers or "status" not in headers:
+        raise RuntimeError("ORDERS missing order_id/status columns")
+    oid_col, status_col = headers["order_id"], headers["status"]
+    return [str(row[oid_col]).strip() for row in values[1:]
+            if len(row) > max(oid_col, status_col)
+            and str(row[status_col]).strip().upper() == "PAID"
+            and str(row[oid_col]).strip()]
 
 
 async def delivery_retry_worker() -> None:

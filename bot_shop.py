@@ -2089,7 +2089,13 @@ def append_order(order_row: Dict[str, Any]) -> None:
     put("created_at", order_row.get("created_at", now_str()))
 
     # RAW preserves the timestamp format and account/order identifiers across Sheet locales.
-    _ws_orders.append_row(row_values, value_input_option="RAW")
+    # A sheet can contain stray logical tables far to the right. Without an
+    # anchor Sheets may append into those tables (observed at RW417), leaving
+    # column A empty and making an otherwise saved order invisible to the bot.
+    result = _ws_orders.append_row(row_values, value_input_option="RAW", table_range="A1")
+    if isinstance(result, dict):
+        logger.info("ORDER_WRITE_LOCATION order=%s range=%s", order_id,
+                    (result.get("updates") or {}).get("updatedRange", ""))
     saved = get_order(order_id)
     if not saved or any(str(saved.get(key, "")) != str(order_row.get(key, ""))
                         for key in ("user_id", "stock_code", "qty", "total")):

@@ -22,6 +22,7 @@ class Worksheet:
         self.rows = [[str(record.get(key, "")) for key in self.headers] for record in records]
         self.fail_append = False
         self.last_append_mode = None
+        self.last_table_range = None
 
     @property
     def col_count(self):
@@ -58,6 +59,7 @@ class Worksheet:
 
     def append_row(self, row, **kwargs):
         self.last_append_mode = kwargs.get("value_input_option")
+        self.last_table_range = kwargs.get("table_range")
         self.append_rows([row], **kwargs)
 
 
@@ -351,6 +353,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         shop.append_order(row)
         self.assertEqual(len(self.orders.rows), 1)
         self.assertEqual(self.orders.last_append_mode, "RAW")
+        self.assertEqual(self.orders.last_table_range, "A1")
         self.assertEqual(shop.get_order(OID)["created_at"], "2026-12-02 14:45:32")
 
     async def test_missing_order_id_header_is_rejected_before_append(self):
@@ -462,6 +465,45 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             await payments.process_payment(self.payload)
         await asyncio.sleep(0)
         self.assertEqual(payments.notify_admins.await_count, initial_alerts)
+
+    async def test_order_append_anchors_before_stray_table_on_right(self):
+        self.orders.rows.clear()
+        self.orders.headers.extend([""] * 490)
+        original_append = self.orders.append_row
+
+        def append_like_sheets(row, **kwargs):
+            if kwargs.get("table_range") != "A1":
+                # Reproduce Sheets selecting a different table far to the right.
+                original_append([""] * 490 + row, **kwargs)
+            else:
+                original_append(row, **kwargs)
+
+        with patch.object(self.orders, "append_row", side_effect=append_like_sheets):
+            shop.append_order({"order_id": OID, "user_id": 123, "stock_code": "TEST",
+                               "qty": 1, "total": 4000})
+        self.assertEqual(self.orders.rows[0][0], OID)
+        self.assertEqual(shop.get_order(OID)["total"], "4000")
+
+    async def test_paid_scanner_ignores_many_unnamed_columns(self):
+        self.set_order(status="PAID")
+        self.orders.headers.extend([""] * 490)
+        with patch.object(self.orders, "get_all_records", side_effect=AssertionError("unsafe reader")):
+            self.assertEqual(payments.paid_order_ids(), [OID])
+
+    async def test_paid_scanner_does_not_treat_misplaced_order_as_paid(self):
+        self.orders.rows.clear()
+        self.orders.headers.extend([""] * 490)
+        row = [""] * 505
+        row[490:496] = [OID, "123", "TEST", "1", "4000", "PAID"]
+        self.orders.rows.append(row)
+        self.assertEqual(payments.paid_order_ids(), [])
+
+    async def test_postgres_append_accepts_sheet_anchor(self):
+        from db_storage import PostgresWorksheet
+        worksheet = object.__new__(PostgresWorksheet)
+        with patch.object(worksheet, "append_rows") as append:
+            worksheet.append_row([OID], value_input_option="RAW", table_range="A1")
+        append.assert_called_once_with([[OID]], value_input_option="RAW")
 
 
 class QrTests(unittest.IsolatedAsyncioTestCase):

@@ -188,7 +188,8 @@ class PostgresWorksheet:
         index = int(col) - 1
         return [row[index] if index < len(row) else "" for row in values]
 
-    def append_row(self, values: List[Any], value_input_option: str = "RAW") -> None:
+    def append_row(self, values: List[Any], value_input_option: str = "RAW",
+                   table_range: Optional[str] = None) -> None:
         self.append_rows([values], value_input_option=value_input_option)
 
     def append_rows(self, rows: List[List[Any]], value_input_option: str = "RAW") -> None:
